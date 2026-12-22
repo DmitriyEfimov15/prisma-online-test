@@ -136,7 +136,14 @@ jobs:
             docker pull "$IMAGE"
 
             docker compose -p plazma-online-dev --env-file .env -f docker-compose.dev.yml up -d --force-recreate
-            curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8540/ -o /dev/null
+
+            # При старте порт уже может быть открыт, пока Nginx ещё не готов.
+            if ! curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --retry-max-time 30 --max-time 4 http://127.0.0.1:8540/ -o /dev/null; then
+              echo "Контейнер не ответил на проверку готовности" >&2
+              docker compose -p plazma-online-dev --env-file .env -f docker-compose.dev.yml ps -a
+              docker compose -p plazma-online-dev --env-file .env -f docker-compose.dev.yml logs --tail 50 cabinet
+              exit 1
+            fi
 
             NGINX_CONF="/etc/nginx/conf.d/plazma-online-dev.conf"
             NGINX_BACKUP="$DEPLOY_DIR/plazma-online-dev.conf.bak"
