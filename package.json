@@ -1,0 +1,43 @@
+{
+  "name": "plazma-online",
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "next dev --webpack",
+    "build": "next build --webpack",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "architecture": "steiger src",
+    "test:browser": "node tests/browser.mjs",
+    "lint": "eslint src app",
+    "format:check": "prettier --check src app tests"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "^5.3.2",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.95.0",
+    "next": "^16.5.3",
+    "radix-ui": "^1.9.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwind-merge": "^3.7.3",
+    "zustand": "^5.1.1"
+  },
+  "private": true,
+  "devDependencies": {
+    "@feature-sliced/steiger-plugin": "latest",
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^22",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "^16.4.6",
+    "playwright": "latest",
+    "prettier": "^3.10.3",
+    "steiger": "latest",
+    "tailwindcss": "^4",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  },
+  "packageManager": "npm@11.21.3"
+}

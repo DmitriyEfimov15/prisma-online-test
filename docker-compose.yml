@@ -1,0 +1,9 @@
+services:
+  cabinet:
+    image: ${REGISTRY_URL}/${REGISTRY_REPO}:${IMAGE_TAG:?IMAGE_TAG is required}
+    labels:
+      env: prod
+      project: plazma-online
+    ports:
+      - "127.0.0.1:8539:80"
+    restart: unless-stopped

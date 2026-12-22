@@ -1,0 +1,130 @@
+name: Deploy
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plazma-online
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    environment: release
+    env:
+      REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
+      REGISTRY_REPO: ${{ secrets.REGISTRY_REPO }}
+      REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Docker login
+        run: echo "$REGISTRY_TOKEN" | docker login "$REGISTRY_URL" -u "$REGISTRY_USER" --password-stdin
+
+      - name: Build and push image client
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            ${{ secrets.REGISTRY_URL }}/${{ secrets.REGISTRY_REPO }}:latest
+            ${{ secrets.REGISTRY_URL }}/${{ secrets.REGISTRY_REPO }}:release-${{ github.sha }}
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: release
+    env:
+      REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
+      REGISTRY_REPO: ${{ secrets.REGISTRY_REPO }}
+      REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+      DEPLOY_DIR: ${{ secrets.DEPLOY_DIR }}
+      IMAGE_TAG: release-${{ github.sha }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Ensure deploy dir exists
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          envs: DEPLOY_DIR
+          script: |
+            mkdir -p "${DEPLOY_DIR:?}"
+
+      - name: Upload compose & configs
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          source: "docker-compose.yml,deploy-prisma.conf"
+          target: ${{ secrets.DEPLOY_DIR }}/
+
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          envs: DEPLOY_DIR,REGISTRY_URL,REGISTRY_REPO,REGISTRY_USER,REGISTRY_TOKEN,IMAGE_TAG
+          script: |
+            set -eu
+            cd "${DEPLOY_DIR:?}"
+
+            IMAGE="${REGISTRY_URL:?}/${REGISTRY_REPO:?}:${IMAGE_TAG:?}"
+            printf 'REGISTRY_URL=%s\nREGISTRY_REPO=%s\nIMAGE_TAG=%s\n' \
+              "$REGISTRY_URL" "$REGISTRY_REPO" "$IMAGE_TAG" > .env
+
+            DOCKER_CONFIG="$(mktemp -d)"
+            export DOCKER_CONFIG
+            trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+            echo "$REGISTRY_TOKEN" | docker login "$REGISTRY_URL" -u "$REGISTRY_USER" --password-stdin
+            docker pull "$IMAGE"
+
+            docker compose -p plazma-online --env-file .env -f docker-compose.yml up -d --force-recreate
+            curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8539/ -o /dev/null
+
+            NGINX_CONF="/etc/nginx/conf.d/plazma-online.conf"
+            NGINX_BACKUP="$DEPLOY_DIR/plazma-online.conf.bak"
+
+            # После выпуска сертификата виртуальным хостом управляет Certbot.
+            if [ -f "$NGINX_CONF" ] && sudo grep -q 'ssl_certificate' "$NGINX_CONF"; then
+              sudo nginx -t
+              exit 0
+            fi
+
+            if [ -f "$NGINX_CONF" ]; then
+              sudo cp "$NGINX_CONF" "$NGINX_BACKUP"
+            else
+              rm -f "$NGINX_BACKUP"
+            fi
+            sudo cp "deploy-prisma.conf" "$NGINX_CONF"
+
+            if sudo nginx -t && sudo systemctl reload nginx; then
+              echo "Deployed $IMAGE successfully."
+            else
+              if [ -f "$NGINX_BACKUP" ]; then
+                sudo cp "$NGINX_BACKUP" "$NGINX_CONF"
+              else
+                sudo rm -f "$NGINX_CONF"
+              fi
+              exit 1
+            fi

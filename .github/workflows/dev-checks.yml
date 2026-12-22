@@ -1,0 +1,166 @@
+name: Dev Stage Checks
+
+on:
+  push:
+    branches:
+      - "dev"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plazma-online-dev
+  cancel-in-progress: false
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - name: Install dependencies
+        run: npx -y npm@11.21.3 ci
+      - name: ESLint
+        run: npm run lint
+
+      - name: Prettier
+        run: npm run format:check
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - name: Install dependencies
+        run: npx -y npm@11.21.3 ci
+      - name: typecheck
+        run: npm run typecheck
+
+      - name: Vitest
+        run: npm test
+
+  build-and-push-to-dev:
+    runs-on: ubuntu-latest
+    needs: ['typecheck', 'lint']
+    environment: dev
+    env:
+      REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
+      REGISTRY_REPO: ${{ secrets.REGISTRY_REPO }}
+      REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Docker login
+        run: echo "$REGISTRY_TOKEN" | docker login "$REGISTRY_URL" -u "$REGISTRY_USER" --password-stdin
+
+      - name: Build and push image client
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            ${{ secrets.REGISTRY_URL }}/${{ secrets.REGISTRY_REPO }}:dev
+            ${{ secrets.REGISTRY_URL }}/${{ secrets.REGISTRY_REPO }}:dev-${{ github.sha }}
+
+  deploy:
+    needs: build-and-push-to-dev
+    runs-on: ubuntu-latest
+    environment: dev
+    env:
+      REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
+      REGISTRY_REPO: ${{ secrets.REGISTRY_REPO }}
+      REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+      DEPLOY_DIR: ${{ secrets.DEPLOY_DIR }}
+      IMAGE_TAG: dev-${{ github.sha }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Ensure deploy dir exists
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          envs: DEPLOY_DIR
+          script: |
+            mkdir -p "${DEPLOY_DIR:?}"
+
+      - name: Upload compose & configs
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          source: "docker-compose.dev.yml,nginx.dev.conf"
+          target: ${{ secrets.DEPLOY_DIR }}/
+
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          envs: DEPLOY_DIR,REGISTRY_URL,REGISTRY_REPO,REGISTRY_USER,REGISTRY_TOKEN,IMAGE_TAG
+          script: |
+            set -eu
+            cd "${DEPLOY_DIR:?}"
+
+            IMAGE="${REGISTRY_URL:?}/${REGISTRY_REPO:?}:${IMAGE_TAG:?}"
+            printf 'REGISTRY_URL=%s\nREGISTRY_REPO=%s\nIMAGE_TAG=%s\n' \
+              "$REGISTRY_URL" "$REGISTRY_REPO" "$IMAGE_TAG" > .env
+
+            DOCKER_CONFIG="$(mktemp -d)"
+            export DOCKER_CONFIG
+            trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+            echo "$REGISTRY_TOKEN" | docker login "$REGISTRY_URL" -u "$REGISTRY_USER" --password-stdin
+            docker pull "$IMAGE"
+
+            docker compose -p plazma-online-dev --env-file .env -f docker-compose.dev.yml up -d --force-recreate
+            curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8540/ -o /dev/null
+
+            NGINX_CONF="/etc/nginx/conf.d/plazma-online-dev.conf"
+            NGINX_BACKUP="$DEPLOY_DIR/plazma-online-dev.conf.bak"
+
+            # После выпуска сертификата виртуальным хостом управляет Certbot.
+            if [ -f "$NGINX_CONF" ] && sudo grep -q 'ssl_certificate' "$NGINX_CONF"; then
+              sudo nginx -t
+              exit 0
+            fi
+
+            if [ -f "$NGINX_CONF" ]; then
+              sudo cp "$NGINX_CONF" "$NGINX_BACKUP"
+            else
+              rm -f "$NGINX_BACKUP"
+            fi
+            sudo cp "nginx.dev.conf" "$NGINX_CONF"
+
+            if sudo nginx -t && sudo systemctl reload nginx; then
+              echo "Deployed $IMAGE successfully."
+            else
+              if [ -f "$NGINX_BACKUP" ]; then
+                sudo cp "$NGINX_BACKUP" "$NGINX_CONF"
+              else
+                sudo rm -f "$NGINX_CONF"
+              fi
+              exit 1
+            fi
